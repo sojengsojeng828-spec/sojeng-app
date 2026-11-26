@@ -10,8 +10,37 @@ import {
   Building2, ScrollText, PieChart, Settings, Tag, ClipboardList, Banknote
 } from "lucide-react";
 import { isSupabaseReady } from './supabase'
-import { useSupabaseSync, loadAllFromSupabase, useSyncStatus, saveToSupabase } from './useSupabaseSync'
+import { useSupabaseSync, loadAllFromSupabase, refreshAllFromSupabase, useSyncStatus } from './useSupabaseSync'
 import { loadProducts, insertProduct, updateProduct, deleteProduct, useProductsRealtime } from './useProductsSync'
+// ลบรายการที่ id ซ้ำออก — ทิ้งเฉพาะตัวที่ "เหมือนกันทุกช่อง" เท่านั้น
+// ถ้า id ซ้ำแต่ข้อมูลต่างกัน จะเก็บไว้ทั้งคู่และเปลี่ยน id ตัวหลังเป็น <id>-DUP2, -DUP3 ... (กันข้อมูลหายเงียบ)
+function dedupById(arr, renamedOut = []) {
+  if (!Array.isArray(arr)) return arr
+  const byId = new Map()
+  const usedIds = new Set(arr.map((x) => x && x.id).filter(Boolean))
+  const out = []
+  for (const item of arr) {
+    if (!item || !item.id) { out.push(item); continue }
+    const json = JSON.stringify(item)
+    const seenList = byId.get(item.id)
+    if (!seenList) { byId.set(item.id, [json]); out.push(item); continue }
+    if (seenList.includes(json)) continue // ซ้ำเป๊ะ ทิ้งได้
+    seenList.push(json)
+    let n = 2, newId
+    do { newId = `${item.id}-DUP${n++}` } while (usedIds.has(newId))
+    usedIds.add(newId)
+    renamedOut.push(`${item.id} → ${newId}`)
+    out.push({ ...item, id: newId })
+  }
+  return out
+}
+
+// วันที่ตามเวลาเครื่อง (เวลาไทย) รูปแบบ YYYY-MM-DD
+// ห้ามใช้ toISOString().slice(0,10) เพราะเป็นเวลา UTC — ช่วง 00:00–06:59 ในไทยจะได้วันที่ของเมื่อวาน
+function localDateStr(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 // ---------- Seed data ----------
 const initialProducts = [];
  // ลูกค้าแต่ละคนสามารถมีบัญชีธนาคารได้หลายบัญชี: bankAccounts = [{id, bankName, accountNo, accountName}]
@@ -199,8 +228,9 @@ function printAsPDF(elementId, title = "") {
 
 // หน้าต่างดูตัวอย่างเอกสารแบบเต็มจอ ก่อนสั่งพิมพ์จริง
 function PrintPreviewOverlay({ preview, onClose }) {
-  if (!preview) return null;
+  // hook ต้องถูกเรียกก่อน return เสมอ (ไม่งั้นเปิดหน้าตัวอย่างแล้ว React error ทั้งแอป)
   const [zoom, setZoom] = React.useState(50);
+  if (!preview) return null;
 
   const handlePrint = () => {
     const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
@@ -542,7 +572,7 @@ function computeDueDate(startDate, monthOffset, dueDayOfMonth) {
   const lastDayOfMonth = new Date(targetYear, normalizedMonth + 1, 0).getDate();
   const day = Math.min(Math.max(1, Number(dueDayOfMonth) || d.getDate()), lastDayOfMonth);
   const result = new Date(targetYear, normalizedMonth, day);
-  return result.toISOString().slice(0, 10);
+  return localDateStr(result);
 }
 
 function computeAmortizationSchedule(loan) {
@@ -751,12 +781,30 @@ function genId(prefix, list, dateStr) {
   const dd = String(now.getDate()).padStart(2, "0");
   const datePart = `${yy}${mm}${dd}`;
   const dayPrefix = `${prefix}${datePart}`;
-  const dayCount = list.filter((item) => {
-    const id = typeof item === "string" ? item : (item.refNo || item.id || "");
-    return id.startsWith(dayPrefix);
-  }).length;
-  return `${dayPrefix}${String(dayCount + 1).padStart(3, "0")}`;
+  // ใช้ "เลขที่มากที่สุด + 1" แทน "จำนวนรายการ + 1"
+  // (แบบเดิม ถ้าลบใบกลางๆ ออก เช่น มี 001,002,003 แล้วลบ 002 → ใบถัดไปได้ 003 ซ้ำ)
+  let maxSeq = 0;
+  list.forEach((item) => {
+    if (!item) return;
+    const ids = typeof item === "string" ? [item] : [item.refNo, item.id];
+    ids.forEach((id) => {
+      if (typeof id !== "string" || !id.startsWith(dayPrefix)) return;
+      const m = id.slice(dayPrefix.length).match(/^(\d+)/);
+      if (m) maxSeq = Math.max(maxSeq, parseInt(m[1], 10));
+    });
+  });
+  return `${dayPrefix}${String(maxSeq + 1).padStart(3, "0")}`;
 }
+// เช็คว่าเลขที่เอกสารซ้ำกับที่มีอยู่แล้วหรือไม่ (ตอนแก้ไข ถ้าเลขเดิมไม่เปลี่ยน ถือว่าไม่ซ้ำ)
+function isDuplicateId(list, newId, modal, field = "id") {
+  if (!newId) return false;
+  if (modal?.mode === "edit" && modal.item?.[field] === newId) return false;
+  return (list || []).some((x) => x && x[field] === newId);
+}
+function alertDuplicateId(id) {
+  alert(`เลขที่ "${id}" มีอยู่แล้ว กรุณาเปลี่ยนเลขที่ก่อนบันทึก`);
+}
+
 function genSeqId(prefix, list) {
   const nums = list
     .map((item) => {
@@ -1457,78 +1505,70 @@ export default function App() {
   const syncStatus = useSyncStatus()
   useProductsRealtime(setProducts, dbLoaded)
 
+  // นำข้อมูลที่โหลดจาก Supabase ใส่ state (ใช้ร่วมกันทั้งตอนเปิดแอปและปุ่ม "โหลดข้อมูลล่าสุด")
+  const applyLoadedData = (data, prods) => {
+    const renamed = []
+    const dd = (arr) => dedupById(arr, renamed)
+    if (prods && prods.length > 0) setProducts(dd(prods))
+    if (data.customers)       setCustomers(dd(data.customers))
+    if (data.purchases)       setPurchases(dd(data.purchases))
+    if (data.sales)           setSales(dd(data.sales))
+    if (data.withdrawals)     setWithdrawals(dd(data.withdrawals))
+    if (data.deposits)        setDeposits(dd(data.deposits))
+    if (data.bankTransfers)   setBankTransfers(dd(data.bankTransfers))
+    if (data.expenses)        setExpenses(dd(data.expenses))
+    if (data.loans)           setLoans(dd(data.loans))
+    if (data.storeBankAccounts) setStoreBankAccounts(dd(data.storeBankAccounts))
+    if (data.shopProfile)     setShopProfile(data.shopProfile)
+    if (data.companySettings) setCompanySettings(data.companySettings)
+    if (data.users)           setUsers(data.users)
+    if (data.unitOptions)     setUnitOptions(data.unitOptions)
+    if (data.expenseCategories) setExpenseCategories(data.expenseCategories)
+    if (data.productCategories) setProductCategories(data.productCategories)
+    if (data.assets)          setAssets(dd(data.assets))
+    if (data.shareholders)    setShareholders(data.shareholders)
+    if (data.dividendPayments) setDividendPayments(dd(data.dividendPayments))
+    if (data.deliveries)      setDeliveries(dd(data.deliveries))
+    if (data.prepayments)     setPrepayments(dd(data.prepayments))
+    if (renamed.length > 0) {
+      console.warn('พบเลขที่ซ้ำแต่ข้อมูลต่างกัน — เปลี่ยนเลขให้อัตโนมัติ:', renamed)
+      alert(`พบเอกสารเลขที่ซ้ำกันแต่ข้อมูลไม่เหมือนกัน ${renamed.length} รายการ\nระบบเก็บไว้ทั้งหมดและเปลี่ยนเลขให้แล้ว:\n` + renamed.slice(0, 15).join('\n'))
+    }
+  }
+
+  // ถ้าโหลดครั้งแรกไม่สำเร็จ จะไม่เปิด auto-sync (กันไม่ให้ข้อมูลว่างในเครื่องไปทับข้อมูลบน server)
+  const [loadFailed, setLoadFailed] = useState(false)
+
   // โหลดข้อมูลจาก Supabase ครั้งแรก
   useEffect(() => {
-    if (!isSupabaseReady) { setDbLoaded(true);
-; return }
-    // ลบรายการที่ id ซ้ำออกก่อน set state (ป้องกันบิลซ้ำจากปัญหา sync เก่า)
-    const dedup = (arr) => {
-      if (!Array.isArray(arr)) return arr
-      const seen = new Set()
-      return arr.filter(item => {
-        if (!item || !item.id) return true
-        if (seen.has(item.id)) return false
-        seen.add(item.id)
-        return true
-      })
-    }
-
+    if (!isSupabaseReady) { setDbLoaded(true); return }
     Promise.all([loadAllFromSupabase(), loadProducts()]).then(([data, prods]) => {
-      if (prods && prods.length > 0) setProducts(dedup(prods))
-      if (data) {
-        if (data.customers)     setCustomers(dedup(data.customers))
-        if (data.purchases)     setPurchases(dedup(data.purchases))
-        if (data.sales)         setSales(dedup(data.sales))
-        if (data.withdrawals)   setWithdrawals(dedup(data.withdrawals))
-        if (data.deposits)      setDeposits(dedup(data.deposits))
-        if (data.bankTransfers) setBankTransfers(dedup(data.bankTransfers))
-        if (data.expenses)      setExpenses(dedup(data.expenses))
-        if (data.loans)         setLoans(dedup(data.loans))
-        if (data.storeBankAccounts) setStoreBankAccounts(dedup(data.storeBankAccounts))
-        if (data.shopProfile)   setShopProfile(data.shopProfile)
-        if (data.companySettings) setCompanySettings(data.companySettings)
-        if (data.users)         setUsers(data.users)
-        if (data.unitOptions)   setUnitOptions(data.unitOptions)
-        if (data.expenseCategories) setExpenseCategories(data.expenseCategories)
-        if (data.productCategories) setProductCategories(data.productCategories)
-        if (data.assets) setAssets(dedup(data.assets))
-        if (data.shareholders) setShareholders(data.shareholders)
-        if (data.dividendPayments) setDividendPayments(dedup(data.dividendPayments))
-        if (data.deliveries) setDeliveries(dedup(data.deliveries))
-        if (data.prepayments) setPrepayments(dedup(data.prepayments))
-      }
+      if (!data || prods === null) { setLoadFailed(true); return }
+      applyLoadedData(data, prods)
       setDbLoaded(true)
     })
   }, [])
 
-  // ปุ่ม "โหลดข้อมูลล่าสุด" — โหลดจาก Supabase ใหม่ทั้งหมดทันที
+  // ปุ่ม "โหลดข้อมูลล่าสุด" — โหลดจาก Supabase ใหม่ทั้งหมดทันที (ใช้ลองใหม่ได้ถ้าโหลดครั้งแรกพลาด)
   const [isReloading, setIsReloading] = useState(false)
   const reloadFromSupabase = async () => {
     if (!isSupabaseReady || isReloading) return
     setIsReloading(true)
-    const [data, prods] = await Promise.all([loadAllFromSupabase(), loadProducts()])
-    if (prods && prods.length > 0) setProducts(dedup(prods))
-    if (data) {
-      if (data.customers)       setCustomers(dedup(data.customers))
-      if (data.purchases)       setPurchases(dedup(data.purchases))
-      if (data.sales)           setSales(dedup(data.sales))
-      if (data.withdrawals)     setWithdrawals(dedup(data.withdrawals))
-      if (data.deposits)        setDeposits(dedup(data.deposits))
-      if (data.bankTransfers)   setBankTransfers(dedup(data.bankTransfers))
-      if (data.expenses)        setExpenses(dedup(data.expenses))
-      if (data.loans)           setLoans(dedup(data.loans))
-      if (data.storeBankAccounts) setStoreBankAccounts(dedup(data.storeBankAccounts))
-      if (data.shopProfile)     setShopProfile(data.shopProfile)
-      if (data.companySettings) setCompanySettings(data.companySettings)
-      if (data.users)           setUsers(data.users)
-      if (data.unitOptions)     setUnitOptions(data.unitOptions)
-      if (data.expenseCategories) setExpenseCategories(data.expenseCategories)
-      if (data.productCategories) setProductCategories(data.productCategories)
-      if (data.assets)          setAssets(dedup(data.assets))
-      if (data.shareholders)    setShareholders(data.shareholders)
-      if (data.dividendPayments) setDividendPayments(dedup(data.dividendPayments))
-      if (data.deliveries) setDeliveries(dedup(data.deliveries))
-      if (data.prepayments) setPrepayments(dedup(data.prepayments))
+    if (dbLoaded) {
+      // ปกติ: ดึงของใหม่จากเครื่องอื่นมารวม โดยไม่ทับสิ่งที่เครื่องนี้ยังไม่ได้บันทึก
+      const [ok, prods] = await Promise.all([refreshAllFromSupabase(), loadProducts()])
+      if (prods) setProducts(dedupById(prods))
+      if (!ok || prods === null) alert("โหลดข้อมูลจากเซิร์ฟเวอร์ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่")
+    } else {
+      // โหลดครั้งแรกเคยพลาด: โหลดทั้งหมดใหม่แล้วค่อยเปิด sync
+      const [data, prods] = await Promise.all([loadAllFromSupabase(), loadProducts()])
+      if (!data || prods === null) {
+        alert("โหลดข้อมูลจากเซิร์ฟเวอร์ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่")
+      } else {
+        applyLoadedData(data, prods)
+        setLoadFailed(false)
+        setDbLoaded(true)
+      }
     }
     setIsReloading(false)
   }
@@ -1832,7 +1872,17 @@ export default function App() {
       </div>
 
       {/* Main content — independently scrollable */}
-      <div style={{ flex: 1, padding: "28px 32px", overflowY: "auto", overflowX: "auto", minHeight: "100vh", marginLeft: sidebarOpen ? 220 : 64, transition: "margin-left 0.2s ease", boxSizing: "border-box", width: sidebarOpen ? "calc(100vw - 220px)" : "calc(100vw - 64px)" }}>        {tab === "dashboard" && <Dashboard products={products} customers={customers} purchases={purchases} sales={sales} inventory={inventory} expenses={expenses} loans={loans} storeBankAccounts={storeBankAccounts} deposits={deposits} bankTransfers={bankTransfers} expenseCategories={expenseCategories} prepayments={prepayments} />}
+      <div style={{ flex: 1, padding: "28px 32px", overflowY: "auto", overflowX: "auto", minHeight: "100vh", marginLeft: sidebarOpen ? 220 : 64, transition: "margin-left 0.2s ease", boxSizing: "border-box", width: sidebarOpen ? "calc(100vw - 220px)" : "calc(100vw - 64px)" }}>
+        {loadFailed && (
+          <div style={{ background: "#fef2f2", border: "1px solid #fca5a5", color: "#991b1b", padding: "12px 16px", borderRadius: 8, marginBottom: 16, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <strong>โหลดข้อมูลจากเซิร์ฟเวอร์ไม่สำเร็จ</strong>
+            <span style={{ fontSize: 13 }}>ระบบหยุดบันทึกอัตโนมัติไว้ก่อน เพื่อไม่ให้ข้อมูลบนเซิร์ฟเวอร์ถูกเขียนทับ — สิ่งที่แก้ไขตอนนี้จะยังไม่ถูกบันทึก</span>
+            <button onClick={reloadFromSupabase} disabled={isReloading} style={{ marginLeft: "auto", background: "#991b1b", color: "#fff", border: "none", borderRadius: 6, padding: "6px 14px", cursor: "pointer", fontWeight: 600 }}>
+              {isReloading ? "กำลังโหลด..." : "ลองโหลดใหม่"}
+            </button>
+          </div>
+        )}
+        {tab === "dashboard" && <Dashboard products={products} customers={customers} purchases={purchases} sales={sales} inventory={inventory} expenses={expenses} loans={loans} storeBankAccounts={storeBankAccounts} deposits={deposits} bankTransfers={bankTransfers} expenseCategories={expenseCategories} prepayments={prepayments} />}
         {tab === "products" && <ProductsTab products={products} setProducts={setProducts} unitOptions={unitOptions} setUnitOptions={setUnitOptions} productCategories={productCategories} setProductCategories={setProductCategories} />}
         {tab === "customers" && <CustomersTab customers={customers} setCustomers={setCustomers} />}
         {tab === "purchases" && <PurchasesTab products={products} customers={customers} purchases={purchases} setPurchases={setPurchases} storeBankAccounts={storeBankAccounts} deposits={deposits} companySettings={companySettings} />}
@@ -1868,7 +1918,7 @@ function Dashboard({ products, customers, purchases, sales, inventory, expenses,
   const [expandedStockTypes, setExpandedStockTypes] = useState({}); // { [type]: bool } ติ๊กเลือกเพื่อดูรายการสินค้าในประเภทนั้น
 
   // ---------- ตัวเลือกช่วงเวลา: รายวัน / ช่วงวันที่ (เลือกเอง) / ทั้งหมด ----------
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateStr();
   const [periodMode, setPeriodMode] = useState("day"); // "all" | "day" | "range"
   const [periodDate, setPeriodDate] = useState(today);
   const [rangeStart, setRangeStart] = useState(today);
@@ -3461,12 +3511,12 @@ function CustomersTab({ customers, setCustomers }) {
 
   const save = () => {
     if (!form.name.trim()) return;
-    if (modal.mode === "add") setCustomers([...customers, { ...form, deliveries: Number(form.deliveries) || 0 }]);
-    else setCustomers(customers.map((c) => (c.id === modal.item.id ? { ...form, deliveries: Number(form.deliveries) || 0 } : c)));
+    if (modal.mode === "add") setCustomers((prev) => [...prev, { ...form, deliveries: Number(form.deliveries) || 0 }]);
+    else setCustomers((prev) => prev.map((c) => (c.id === modal.item.id ? { ...form, deliveries: Number(form.deliveries) || 0 } : c)));
     setModal(null);
   };
 
-  const remove = (id) => setCustomers(customers.filter((c) => c.id !== id));
+  const remove = (id) => setCustomers((prev) => prev.filter((c) => c.id !== id));
 
   // รับรูปภาพบัตรประชาชนและแปลงเป็น base64
   const handleIdCardImage = (e) => {
@@ -3567,28 +3617,20 @@ function CustomersTab({ customers, setCustomers }) {
         <ImportCustomersModal
           onClose={() => setImportModal(false)}
           onImport={async (rows) => {
-            const newCustomers = [];
-            const updatedCustomers = [...customers];
-            rows.forEach((r) => {
-              if (!r.id) r.id = genSeqId("C", updatedCustomers);
-              const existing = updatedCustomers.findIndex(c => c.id === r.id);
-              if (existing >= 0) {
-                updatedCustomers[existing] = { ...updatedCustomers[existing], ...r };
-              } else {
-                newCustomers.push(r);
-              }
+            // ทำบนข้อมูลล่าสุดเสมอ (functional update) และสร้างรหัสใหม่โดยนับรวมแถวที่เพิ่งเพิ่มด้วย
+            // (เดิมแถวที่ไม่มีรหัสหลายแถวได้รหัสเดียวกัน แล้วถูกตัดทิ้งตอนโหลดใหม่)
+            setCustomers((prev) => {
+              const all = [...prev];
+              rows.forEach((r0) => {
+                const r = { ...r0 };
+                if (!r.id) r.id = genSeqId("C", all);
+                const existing = all.findIndex((c) => c.id === r.id);
+                if (existing >= 0) all[existing] = { ...all[existing], ...r };
+                else all.push(r);
+              });
+              return all;
             });
-            const allUpdated = [...updatedCustomers, ...newCustomers];
-            setCustomers(allUpdated);
-            let failed = 0;
-            const BATCH = 50;
-            for (let i = 0; i < allUpdated.length; i += BATCH) {
-              const batch = allUpdated.slice(i, i + BATCH);
-              const ok = await saveToSupabase('customers', batch);
-              if (!ok) failed += batch.length;
-            }
-            if (failed > 0) alert("นำเข้าสำเร็จ " + (allUpdated.length - failed) + "/" + allUpdated.length + " รายการ");
-            else alert("นำเข้าสำเร็จ! " + rows.length + " รายการ");
+            alert("นำเข้าสำเร็จ! " + rows.length + " รายการ");
           }}
         />
       )}
@@ -3687,12 +3729,12 @@ function PurchasesTab({ products, customers, purchases, setPurchases, storeBankA
   const blankItem = () => ({ productId: "", qty: 0, deductPct: 0, deductKg: 0, price: 0 });
   const blankPayment = () => ({
     id: "PM" + Date.now().toString().slice(-6),
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
     amount: 0,
     fromStoreBankId: storeBankAccounts[0]?.id || "",
     method: PAYMENT_METHODS[0],
   });
-  const blankForm = () => ({ id: "", date: new Date().toISOString().slice(0, 10), customerId: "", status: "รออนุมัติ", paymentMethod: PURCHASE_PAYMENT_CHANNELS[0], receivingCustomerBankId: "", items: [blankItem()], payments: [], vatRate: 0, vehiclePlate: "", priceType: "normal" });
+  const blankForm = () => ({ id: "", date: localDateStr(), customerId: "", status: "รออนุมัติ", paymentMethod: PURCHASE_PAYMENT_CHANNELS[0], receivingCustomerBankId: "", items: [blankItem()], payments: [], vatRate: 0, vehiclePlate: "", priceType: "normal" });
   const [form, setForm] = useState(blankForm());
 
   const custName = (id) => customers.find((c) => c.id === id)?.name || id;
@@ -3713,7 +3755,7 @@ const { paged, page, setPage, totalPages, total, start, end } = usePagination(fi
   };
 
   const openAdd = () => {
-    const _d1 = new Date().toISOString().slice(0, 10);
+    const _d1 = localDateStr();
     setForm({ ...blankForm(), id: genId("PO", purchases, _d1) });
     setModal({ mode: "add" });
   };
@@ -3752,8 +3794,10 @@ const { paged, page, setPage, totalPages, total, start, end } = usePagination(fi
 
   const save = () => {
     if (!form.id.trim() || form.items.length === 0) return;
+    if (isDuplicateId(purchases, form.id.trim(), modal)) { alertDuplicateId(form.id.trim()); return; }
     const cleaned = {
       ...form,
+      id: form.id.trim(),
       updated_at: new Date().toISOString(),
       items: form.items.map((it) => {
         const qty = Number(it.qty) || 0;
@@ -3765,16 +3809,16 @@ const { paged, page, setPage, totalPages, total, start, end } = usePagination(fi
       }),
       payments: (form.payments || []).map((p) => ({ ...p, amount: Number(p.amount) || 0 })),
     };
-    if (modal.mode === "add") setPurchases([...purchases, cleaned]);
-    else setPurchases(purchases.map((p) => (p.id === modal.item.id ? cleaned : p)));
+    if (modal.mode === "add") setPurchases((prev) => [...prev, cleaned]);
+    else setPurchases((prev) => prev.map((p) => (p.id === modal.item.id ? cleaned : p)));
     setModal(null);
   };
 
-  const remove = (id) => setPurchases(purchases.filter((p) => p.id !== id));
+  const remove = (id) => setPurchases((prev) => prev.filter((p) => p.id !== id));
 
-  const approve = (id) => setPurchases(purchases.map((p) => (p.id === id ? { ...p, status: "อนุมัติแล้ว", updated_at: new Date().toISOString() } : p)));
-  const cancelPO = (id) => setPurchases(purchases.map((p) => (p.id === id ? { ...p, status: "ยกเลิก" } : p)));
-  const revertToPending = (id) => setPurchases(purchases.map((p) => (p.id === id ? { ...p, status: "รออนุมัติ" } : p)));
+  const approve = (id) => setPurchases((prev) => prev.map((p) => (p.id === id ? { ...p, status: "อนุมัติแล้ว", updated_at: new Date().toISOString() } : p)));
+  const cancelPO = (id) => setPurchases((prev) => prev.map((p) => (p.id === id ? { ...p, status: "ยกเลิก" } : p)));
+  const revertToPending = (id) => setPurchases((prev) => prev.map((p) => (p.id === id ? { ...p, status: "รออนุมัติ" } : p)));
 
   const lineNet = (it) => {
     const qty = Number(it.qty) || 0;
@@ -3977,7 +4021,7 @@ const { paged, page, setPage, totalPages, total, start, end } = usePagination(fi
               <input style={inputStyle} value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} onKeyDown={(e) => handleEnterNavigate(e, save)} />
             </Field>
             <Field label="วันที่ซื้อ">
-              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, id: genId("PO", purchases, e.target.value) })} onKeyDown={(e) => handleEnterNavigate(e, save)} />
+              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, ...(modal.mode === "add" ? { id: genId("PO", purchases, e.target.value) } : {}) })} onKeyDown={(e) => handleEnterNavigate(e, save)} />
             </Field>
             <Field label="ลูกค้า (ผู้ขาย)">
               <CustomerSelect customers={customers} value={form.customerId} onChange={(cid) => setForm({ ...form, customerId: cid })} />
@@ -4380,7 +4424,8 @@ function PurchasePdfModal({ po, customer, products, storeBankAccounts, companySe
 // ซิงค์ยอดเบิกที่ผูกกับใบขายแต่ละใบ: รวมจำนวน+มูลค่าของทุก LOT ตาม (targetSaleId, targetProductId)
 // แล้วเขียนกลับเป็นรายการสินค้า (item) ในใบขายนั้น (สร้าง/อัปเดต/ลบ ตามความเหมาะสม)
 // ราคาขาย (price) ที่ผู้ใช้กำหนดไว้เองจะยังคงอยู่ ไม่ถูกเขียนทับ
-function syncWithdrawalsToSales(sales, withdrawalLots) {
+// onlySaleIds: ถ้าระบุ จะแก้เฉพาะใบขายในชุดนี้ (กันไปลบรายการเบิกของใบขายอื่น ในกรณีที่ใบเบิกของเครื่องอื่นยังโหลดมาไม่ถึง)
+function syncWithdrawalsToSales(sales, withdrawalLots, onlySaleIds) {
   // group ทุกรายการเบิกในทุก LOT ตาม targetSaleId -> targetProductId
   const bySale = {};
   withdrawalLots.forEach((lot) => {
@@ -4395,15 +4440,17 @@ function syncWithdrawalsToSales(sales, withdrawalLots) {
   });
 
   return sales.map((inv) => {
+    if (onlySaleIds && !onlySaleIds.has(inv.id)) return inv;
     const groups = bySale[inv.id];
+    const invItems = inv.items || [];
     // เก็บรายการที่ไม่ใช่มาจากการเบิก ไว้เหมือนเดิม
-    const nonWithdrawalItems = inv.items.filter((it) => !it.fromWithdrawal);
+    const nonWithdrawalItems = invItems.filter((it) => !it.fromWithdrawal);
     if (!groups) {
       // ไม่มีรายการเบิกผูกกับใบนี้ -> เอารายการ fromWithdrawal เดิมออกถ้ามี (ไม่มีข้อมูลเบิกแล้ว)
-      return inv.items.some((it) => it.fromWithdrawal) ? { ...inv, items: nonWithdrawalItems } : inv;
+      return invItems.some((it) => it.fromWithdrawal) ? { ...inv, items: nonWithdrawalItems } : inv;
     }
     const withdrawalItems = Object.entries(groups).map(([targetProductId, g]) => {
-      const existing = inv.items.find((it) => it.fromWithdrawal && it.productId === targetProductId);
+      const existing = invItems.find((it) => it.fromWithdrawal && it.productId === targetProductId);
       const avgCost = g.qty > 0 ? g.value / g.qty : 0;
       // คงค่า "จำนวนหัก" ที่ผู้ใช้แก้ไขเองไว้ (ถ้ามี) แล้วคำนวณจำนวนสุทธิใหม่จาก qty - deduct
       const deduct = existing ? (Number(existing.deduct) || 0) : 0;
@@ -4442,8 +4489,8 @@ function WithdrawalsTab({ products, purchases, sales, setSales, withdrawals, set
   const blankLineItem = () => ({ sourceProductId: "", qty: 0, targetProductId: "" });
 
   const blankForm = () => ({
-    id: genId("WD", withdrawals, new Date().toISOString().slice(0, 10)),
-    date: new Date().toISOString().slice(0, 10),
+    id: genId("WD", withdrawals, localDateStr()),
+    date: localDateStr(),
     targetSaleMode: "existing", // existing | new
     targetSaleId: sales[0]?.id || "",
     newSaleId: "",
@@ -4554,29 +4601,34 @@ function WithdrawalsTab({ products, purchases, sales, setSales, withdrawals, set
       targetSaleId,
       items: lineItems,
     };
+    if (isDuplicateId(withdrawals, newLot.id, modal)) { alertDuplicateId(newLot.id); return; }
 
-    let updatedSales = sales;
-    // สร้างใบขายใหม่ถ้าจำเป็น
-    if (!sales.find((s) => s.id === targetSaleId)) {
-      updatedSales = [...sales, {
-        id: targetSaleId, date: form.date, customerId: customers[0]?.id || "",
-        items: [], discount: 0, vatRate: 7, paymentMethod: PAYMENT_METHODS[0], paymentStatus: PAYMENT_STATUSES[0],
-      }];
-    }
+    const editingId = modal.mode === "edit" ? modal.item.id : null;
+    const applyLot = (list) => editingId
+      ? list.map((w) => (w.id === editingId ? newLot : w))
+      : [...list, newLot];
+    // อัปเดตเฉพาะใบขายที่เกี่ยวกับใบเบิกนี้ (ใบเดิม + ใบใหม่ ถ้าย้ายใบขาย) — ไม่ไปเขียนใบขายใบอื่น
+    const affected = new Set([targetSaleId, modal.mode === "edit" ? modal.item.targetSaleId : null].filter(Boolean));
+    const lotsAfter = applyLot(withdrawals);
+    const newSale = {
+      id: targetSaleId, date: form.date, customerId: customers[0]?.id || "",
+      items: [], discount: 0, vatRate: 7, paymentMethod: PAYMENT_METHODS[0], paymentStatus: PAYMENT_STATUSES[0],
+    };
 
-    const updatedWithdrawals = modal.mode === "edit"
-      ? withdrawals.map((w) => (w.id === modal.item.id ? newLot : w))
-      : [...withdrawals, newLot];
-
-    setSales(syncWithdrawalsToSales(updatedSales, updatedWithdrawals));
-    setWithdrawals(updatedWithdrawals);
+    setSales((prev) => {
+      const base = prev.some((s) => s.id === targetSaleId) ? prev : [...prev, newSale];
+      return syncWithdrawalsToSales(base, lotsAfter, affected);
+    });
+    setWithdrawals((prev) => applyLot(prev));
     setModal(null);
   };
 
   const remove = (id) => {
-    const updatedWithdrawals = withdrawals.filter((w) => w.id !== id);
-    setSales(syncWithdrawalsToSales(sales, updatedWithdrawals));
-    setWithdrawals(updatedWithdrawals);
+    const lot = withdrawals.find((w) => w.id === id);
+    const affected = new Set([lot?.targetSaleId].filter(Boolean));
+    const lotsAfter = withdrawals.filter((w) => w.id !== id);
+    setSales((prev) => syncWithdrawalsToSales(prev, lotsAfter, affected));
+    setWithdrawals((prev) => prev.filter((w) => w.id !== id));
   };
 
   const filtered = withdrawals.filter((w) =>
@@ -4774,7 +4826,7 @@ function WithdrawalsTab({ products, purchases, sales, setSales, withdrawals, set
               <input style={inputStyle} value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} />
             </Field>
             <Field label="วันที่เบิก">
-              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, id: genId("WD", withdrawals, e.target.value) })} />
+              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, ...(modal.mode === "add" ? { id: genId("WD", withdrawals, e.target.value) } : {}) })} />
             </Field>
             <Field label="นำไปเปิดบิลขาย (Invoice)">
               <div style={{ display: "flex", gap: 8 }}>
@@ -4954,9 +5006,9 @@ function SalesTab({ products, customers, sales, setSales, inventory, withdrawals
   const [dateTo, setDateTo] = useState("");
 
   const blankItem = () => ({ productId: "", qty: 0, deduct: 0, price: 0 });
-  const blankPayment = () => ({ id: "SP" + Date.now().toString().slice(-6), date: new Date().toISOString().slice(0, 10), amount: 0, method: PAYMENT_METHODS[0], toStoreBankId: "", note: "" });
+  const blankPayment = () => ({ id: "SP" + Date.now().toString().slice(-6), date: localDateStr(), amount: 0, method: PAYMENT_METHODS[0], toStoreBankId: "", note: "" });
   const blankForm = () => ({
-    id: "", date: new Date().toISOString().slice(0, 10), customerId: "",
+    id: "", date: localDateStr(), customerId: "",
     items: [blankItem()], discount: 0, vatRate: 7, paymentStatus: PAYMENT_STATUSES[0],
     payments: [], vehiclePlate: "",
   });
@@ -4969,7 +5021,7 @@ function SalesTab({ products, customers, sales, setSales, inventory, withdrawals
   const filtered = sales.filter((inv) => inv.id.includes(search) || custName(inv.customerId).includes(search)).filter((inv) => (!dateFrom || (inv.date || "") >= dateFrom) && (!dateTo || (inv.date || "") <= dateTo)).sort((a, b) => (b.date || "").localeCompare(a.date || "") || b.id.localeCompare(a.id));
   const { paged, page, setPage, totalPages, total, start, end } = usePagination(filtered);
     
-  const openAdd = () => { const _d2 = new Date().toISOString().slice(0, 10); setForm({ ...blankForm(), id: genId("INV", sales, _d2) }); setModal({ mode: "add" }); };
+  const openAdd = () => { const _d2 = localDateStr(); setForm({ ...blankForm(), id: genId("INV", sales, _d2) }); setModal({ mode: "add" }); };
   const openEdit = (item) => {
     let payments = item.payments && item.payments.length > 0 ? [...item.payments] : [];
     setForm(JSON.parse(JSON.stringify({ ...item, payments })));
@@ -5015,18 +5067,20 @@ function SalesTab({ products, customers, sales, setSales, inventory, withdrawals
 
   const save = () => {
     if (!form.id.trim() || form.items.length === 0) return;
+    if (isDuplicateId(sales, form.id.trim(), modal)) { alertDuplicateId(form.id.trim()); return; }
     const cleaned = {
       ...form,
+      id: form.id.trim(),
       discount: Number(form.discount) || 0,
       vatRate: Number(form.vatRate) || 0,
       items: form.items.map((it) => ({ ...it, qty: Number(it.qty) || 0, deduct: Number(it.deduct) || 0, net: (Number(it.qty) || 0) - (Number(it.deduct) || 0), price: Number(it.price) || 0 })),
     };
-    if (modal.mode === "add") setSales([...sales, cleaned]);
-    else setSales(sales.map((s) => (s.id === modal.item.id ? cleaned : s)));
+    if (modal.mode === "add") setSales((prev) => [...prev, cleaned]);
+    else setSales((prev) => prev.map((s) => (s.id === modal.item.id ? cleaned : s)));
     setModal(null);
   };
 
-  const remove = (id) => setSales(sales.filter((s) => s.id !== id));
+  const remove = (id) => setSales((prev) => prev.filter((s) => s.id !== id));
 
   const statusColor = (st) => {
     if (st === "ชำระแล้ว") return { bg: "#eaf3de", color: "#27500a" };
@@ -5118,7 +5172,7 @@ function SalesTab({ products, customers, sales, setSales, inventory, withdrawals
               <input style={inputStyle} value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} onKeyDown={(e) => handleEnterNavigate(e, save)} placeholder="เช่น INV-2606-002" />
             </Field>
             <Field label="วันที่">
-              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, id: genId("INV", sales, e.target.value) })} onKeyDown={(e) => handleEnterNavigate(e, save)} />
+              <input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, ...(modal.mode === "add" ? { id: genId("INV", sales, e.target.value) } : {}) })} onKeyDown={(e) => handleEnterNavigate(e, save)} />
             </Field>
             <Field label="ลูกค้า">
               <CustomerSelect customers={customers} value={form.customerId} onChange={(cid) => setForm({ ...form, customerId: cid })} labelWithId={false} />
@@ -5471,7 +5525,7 @@ function SalesInvoiceModal({ inv, customer, products, storeBankAccounts, company
 function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, storeBankAccounts, deposits, expenses, setExpenses, companySettings, setCompanySettings, bankTransfers, inventory }) {
   const [showCreditSetting, setShowCreditSetting] = React.useState(false);
   const [showExpenseBreakdown, setShowExpenseBreakdown] = React.useState(false);
-  const [creditDate, setCreditDate] = React.useState(new Date().toISOString().slice(0, 10));
+  const [creditDate, setCreditDate] = React.useState(localDateStr());
   const [creditManual, setCreditManual] = React.useState(0); // ยอดตกหล่น กรอกมือ
   const [returnBankName, setReturnBankName] = React.useState(""); // ธนาคารโอนคืน
   const [returnBankNo, setReturnBankNo] = React.useState("");   // เลขที่บัญชีโอนคืน
@@ -5658,7 +5712,7 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
   // ---------- ฟอร์มบันทึกการจ่าย/รับเงิน (รองรับแบ่งจ่ายหลายงวดในครั้งเดียว) ----------
   const blankPaymentRow = (row, isFirst) => ({
     id: (row.kind === "sale" ? "SP" : "PM") + Date.now().toString().slice(-6) + Math.floor(Math.random() * 1000),
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
     amount: isFirst ? Math.round(row.remaining * 100) / 100 : 0,
     method: PAYMENT_METHODS[0],
     fromStoreBankId: row.kind === "purchase" || row.kind === "expense" ? (storeBankAccounts[0]?.id || "") : undefined,
@@ -5701,11 +5755,11 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
     const realId = payModal.doc?.id ?? payModal.id;
     const ts = new Date().toISOString();
     if (payModal.kind === "purchase") {
-      setPurchases(purchases.map((po) => po.id === realId ? { ...po, payments: [...(po.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : po));
+      setPurchases((prev) => prev.map((po) => po.id === realId ? { ...po, payments: [...(po.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : po));
     } else if (payModal.kind === "expense") {
-      setExpenses(expenses.map((e) => e.id === realId ? { ...e, payments: [...(e.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : e));
+      setExpenses((prev) => prev.map((e) => e.id === realId ? { ...e, payments: [...(e.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : e));
     } else {
-      setSales(sales.map((inv) => inv.id === realId ? { ...inv, payments: [...(inv.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : inv));
+      setSales((prev) => prev.map((inv) => inv.id === realId ? { ...inv, payments: [...(inv.payments || []), ...cleaned], writeOff: writeOffChecked, updated_at: ts } : inv));
     }
     setPayModal(null);
     setPayRows(null);
@@ -5731,21 +5785,21 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
     const cleaned = { ...editPaymentForm, amount: Number(editPaymentForm.amount) || 0 };
     const realId = historyModal.doc?.id ?? historyModal.id;
     if (historyModal.kind === "purchase") {
-      setPurchases(purchases.map((po) => {
+      setPurchases((prev) => prev.map((po) => {
         if (po.id !== realId) return po;
         const newPayments = [...(po.payments || [])];
         newPayments[editingPaymentIdx] = cleaned;
         return { ...po, payments: newPayments };
       }));
     } else if (historyModal.kind === "expense") {
-      setExpenses(expenses.map((e) => {
+      setExpenses((prev) => prev.map((e) => {
         if (e.id !== realId) return e;
         const newPayments = [...(e.payments || [])];
         newPayments[editingPaymentIdx] = cleaned;
         return { ...e, payments: newPayments };
       }));
     } else {
-      setSales(sales.map((inv) => {
+      setSales((prev) => prev.map((inv) => {
         if (inv.id !== realId) return inv;
         const newPayments = [...(inv.payments || [])];
         newPayments[editingPaymentIdx] = cleaned;
@@ -5768,15 +5822,12 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
     if (kind === "purchase") {
       updatedItem = { ...historyModal.doc, payments: newPayments, writeOff: false, updated_at: ts };
       setPurchases(prev => prev.map((po) => po.id === realId ? updatedItem : po));
-      saveToSupabase("purchases", [updatedItem]);
     } else if (kind === "expense") {
       updatedItem = { ...historyModal.doc, payments: newPayments, writeOff: false, updated_at: ts };
       setExpenses(prev => prev.map((e) => e.id === realId ? updatedItem : e));
-      saveToSupabase("expenses", [updatedItem]);
     } else {
       updatedItem = { ...historyModal.doc, payments: newPayments, writeOff: false, updated_at: ts };
       setSales(prev => prev.map((inv) => inv.id === realId ? updatedItem : inv));
-      saveToSupabase("sales", [updatedItem]);
     }
     // อัปเดต historyModal ให้แสดงยอดใหม่
     setHistoryModal({ ...historyModal, doc: updatedItem });
@@ -6068,10 +6119,13 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
                           setTransferDetailModal({ row: r });
                         }
                       }} style={{ width: 16, height: 16, cursor: "pointer", accentColor: "#185fa5" }} />
-                      {getFlag(r.id, "transfer") && transferDetails[r.id]?.bankId && (
+                      {getFlag(r.id, "transfer") && Array.isArray(transferDetails[r.id]) && transferDetails[r.id].length > 0 && (
                         <span style={{ fontSize: 10, color: "#185fa5", cursor: "pointer" }}
-                          onClick={() => { setTransferBankId(transferDetails[r.id]?.bankId || ""); setTransferAmount(transferDetails[r.id]?.amount || r.remaining); setTransferDetailModal({ row: r }); }}>
-                          {(storeBankAccounts.find(a=>a.id===transferDetails[r.id].bankId)?.bankName||"") + " ฿" + fmt(transferDetails[r.id].amount)}
+                          onClick={() => {
+                            setTransferEntries(transferDetails[r.id].map((e) => ({ ...e, amount: String(e.amount) })));
+                            setTransferDetailModal({ row: r });
+                          }}>
+                          {transferDetails[r.id].map((e) => (storeBankAccounts.find((a) => a.id === e.bankId)?.bankName || "-") + " ฿" + fmt(e.amount)).join(", ")}
                         </span>
                       )}
                     </div>
@@ -6470,13 +6524,10 @@ function PaymentsTab({ purchases, setPurchases, sales, setSales, customers, stor
                 const updatedDoc = { ...historyModal.doc, writeOff: false, updated_at: ts };
                 if (historyModal.kind === "purchase") {
                   setPurchases(prev => prev.map((po) => po.id === realId ? updatedDoc : po));
-                  saveToSupabase("purchases", [updatedDoc]);
                 } else if (historyModal.kind === "expense") {
                   setExpenses(prev => prev.map((e) => e.id === realId ? updatedDoc : e));
-                  saveToSupabase("expenses", [updatedDoc]);
                 } else {
                   setSales(prev => prev.map((inv) => inv.id === realId ? updatedDoc : inv));
-                  saveToSupabase("sales", [updatedDoc]);
                 }
                 setHistoryModal({ ...historyModal, doc: updatedDoc });
               }}>ยกเลิกการปัดเศษ</button>
@@ -6582,7 +6633,7 @@ function InventoryTab({ products, inventory, storeBankAccounts }) {
   const [expanded, setExpanded] = useState(null);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [showBasket, setShowBasket] = useState(false);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateStr();
 
   const totalOpeningStockQty   = products.reduce((s, p) => s + (Number(p.openingQty) || 0), 0);
   const totalOpeningStockValue = products.reduce((s, p) => s + (Number(p.openingQty) || 0) * (Number(p.openingCost) || 0), 0);
@@ -6815,7 +6866,7 @@ function DepositsTab({ customers, setCustomers, deposits, setDeposits, purchases
 
   const blankForm = () => ({
     id: genId("AE", deposits),
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
     customerId: "",
     amount: 0,
     fromStoreBankId: storeBankAccounts[0]?.id || "",
@@ -6828,13 +6879,14 @@ function DepositsTab({ customers, setCustomers, deposits, setDeposits, purchases
 
   const save = () => {
     if (!form.customerId || !(Number(form.amount) > 0)) return;
+    if (isDuplicateId(deposits, form.id, modal)) { alertDuplicateId(form.id); return; }
     const cleaned = { ...form, amount: Number(form.amount) || 0 };
-    if (modal.mode === "add") setDeposits([...deposits, cleaned]);
-    else setDeposits(deposits.map((d) => (d.id === modal.item.id ? cleaned : d)));
+    if (modal.mode === "add") setDeposits((prev) => [...prev, cleaned]);
+    else setDeposits((prev) => prev.map((d) => (d.id === modal.item.id ? cleaned : d)));
     setModal(null);
   };
 
-  const remove = (id) => setDeposits(deposits.filter((d) => d.id !== id));
+  const remove = (id) => setDeposits((prev) => prev.filter((d) => d.id !== id));
 
   const balances = useMemo(() => computeDepositBalances(customers, deposits, purchases), [customers, deposits, purchases]);
 
@@ -6864,7 +6916,7 @@ function DepositsTab({ customers, setCustomers, deposits, setDeposits, purchases
   const editOpeningModal = (customerId, currentValue) => setOpeningModal({ customerId, amount: String(currentValue || 0) });
   const saveOpening = () => {
     if (!openingModal || !openingModal.customerId) return;
-    setCustomers(customers.map((c) => c.id === openingModal.customerId ? { ...c, depositOpening: Number(openingModal.amount) || 0 } : c));
+    setCustomers((prev) => prev.map((c) => c.id === openingModal.customerId ? { ...c, depositOpening: Number(openingModal.amount) || 0 } : c));
     setOpeningModal(null);
   };
 
@@ -7057,7 +7109,7 @@ function LoansTab({ loans, setLoans, expenses, customers }) {
     annualInterestRate: 0,
     totalInterestAmount: 0,
     totalInstallments: 12,
-    startDate: new Date().toISOString().slice(0, 10),
+    startDate: localDateStr(),
     dueDayOfMonth: new Date().getDate(), // ครบกำหนดชำระทุกวันที่เท่าไรของเดือน (1-31)
     paidInstallments: [], // [{no, expenseId, paidDate}]
   });
@@ -7069,6 +7121,7 @@ function LoansTab({ loans, setLoans, expenses, customers }) {
 
   const save = () => {
     if (!form.name.trim() || !(Number(form.principal) > 0) || !(Number(form.totalInstallments) > 0)) return;
+    if (isDuplicateId(loans, form.id, modal)) { alertDuplicateId(form.id); return; }
     const cleaned = {
       ...form,
       principal: Number(form.principal) || 0,
@@ -7076,12 +7129,12 @@ function LoansTab({ loans, setLoans, expenses, customers }) {
       totalInterestAmount: Number(form.totalInterestAmount) || 0,
       totalInstallments: Number(form.totalInstallments) || 0,
     };
-    if (modal.mode === "add") setLoans([...loans, cleaned]);
-    else setLoans(loans.map((l) => (l.id === modal.item.id ? cleaned : l)));
+    if (modal.mode === "add") setLoans((prev) => [...prev, cleaned]);
+    else setLoans((prev) => prev.map((l) => (l.id === modal.item.id ? cleaned : l)));
     setModal(null);
   };
 
-  const remove = (id) => setLoans(loans.filter((l) => l.id !== id));
+  const remove = (id) => setLoans((prev) => prev.filter((l) => l.id !== id));
 
   // เมื่อเลือกผู้ให้กู้จากฐานข้อมูลลูกค้า ให้เติมชื่อลงในช่อง lender ด้วย (ใช้แสดงผล/ค้นหาในตาราง)
   const handleLenderChange = (customerId) => {
@@ -7359,7 +7412,7 @@ function PrepaymentsTab({ customers, setCustomers, prepayments, setPrepayments, 
   const [dateTo, setDateTo] = useState("");
   const [modal, setModal] = useState(null);
   const [openingModal, setOpeningModal] = useState(null);
-  const [form, setForm] = useState({ id: "", date: new Date().toISOString().slice(0, 10), customerId: customers[0]?.id || "", amount: 0, toStoreBankId: storeBankAccounts[0]?.id || "", note: "" });
+  const [form, setForm] = useState({ id: "", date: localDateStr(), customerId: customers[0]?.id || "", amount: 0, toStoreBankId: storeBankAccounts[0]?.id || "", note: "" });
 
   const openOpeningModal = () => setOpeningModal({ customerId: customers[0]?.id || "", amount: "" });
 
@@ -7377,18 +7430,18 @@ function PrepaymentsTab({ customers, setCustomers, prepayments, setPrepayments, 
 
   const openAdd = () => {
     const id = "PP" + Date.now().toString().slice(-8);
-    setForm({ id, date: new Date().toISOString().slice(0, 10), customerId: customers[0]?.id || "", amount: 0, toStoreBankId: storeBankAccounts[0]?.id || "", note: "" });
+    setForm({ id, date: localDateStr(), customerId: customers[0]?.id || "", amount: 0, toStoreBankId: storeBankAccounts[0]?.id || "", note: "" });
     setModal({ mode: "add" });
   };
 
   const save = () => {
     const cleaned = { ...form, amount: Number(form.amount) || 0 };
-    if (modal.mode === "add") setPrepayments([...prepayments, cleaned]);
-    else setPrepayments(prepayments.map((d) => d.id === modal.item.id ? cleaned : d));
+    if (modal.mode === "add") setPrepayments((prev) => [...prev, cleaned]);
+    else setPrepayments((prev) => prev.map((d) => d.id === modal.item.id ? cleaned : d));
     setModal(null);
   };
 
-  const remove = (id) => setPrepayments(prepayments.filter((d) => d.id !== id));
+  const remove = (id) => setPrepayments((prev) => prev.filter((d) => d.id !== id));
 
   return (
     <div style={{ padding: 24 }}>
@@ -7527,7 +7580,7 @@ function PrepaymentsTab({ customers, setCustomers, prepayments, setPrepayments, 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
             <button style={btnSecondary} onClick={() => setOpeningModal(null)}>ยกเลิก</button>
             <button style={btnPrimary} onClick={() => {
-              setCustomers(customers.map((c) => c.id === openingModal.customerId ? { ...c, prepaymentOpening: Number(openingModal.amount) || 0 } : c));
+              setCustomers((prev) => prev.map((c) => c.id === openingModal.customerId ? { ...c, prepaymentOpening: Number(openingModal.amount) || 0 } : c));
               setOpeningModal(null);
             }}><Save size={16} /> บันทึก</button>
           </div>
@@ -7560,7 +7613,7 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
     whtRate: 0,
   });
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = localDateStr();
   const blankForm = () => ({
     id: "EX" + Date.now().toString().slice(-6),
     refNo: genId("EX", expenses, todayStr),
@@ -7732,6 +7785,8 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
     const items = (form.items || []).map((it) => ({ ...it, amount: Number(it.amount) || 0, vatEnabled: !!it.vatEnabled, whtRate: Number(it.whtRate) || 0 }));
     const totalAmount = items.reduce((s, it) => s + it.amount, 0);
     if (!(totalAmount > 0)) return;
+    if (isDuplicateId(expenses, form.refNo, modal, "refNo")) { alertDuplicateId(form.refNo); return; }
+    if (isDuplicateId(expenses, form.id, modal)) { alertDuplicateId(form.id); return; }
     const cleaned = {
       ...form,
       items,
@@ -7739,12 +7794,12 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
       payments: (form.payments || []).map((p) => ({ ...p, amount: Number(p.amount) || 0 })),
       loanInstallment: pendingInstallment || form.loanInstallment || null,
     };
-    if (modal.mode === "add") setExpenses([...expenses, cleaned]);
-    else setExpenses(expenses.map((e) => (e.id === modal.item.id ? cleaned : e)));
+    if (modal.mode === "add") setExpenses((prev) => [...prev, cleaned]);
+    else setExpenses((prev) => prev.map((e) => (e.id === modal.item.id ? cleaned : e)));
 
     // ถ้าผูกกับงวดผ่อน ให้บันทึกสถานะ "จ่ายแล้ว" ในสัญญาเงินกู้ด้วย
     if (cleaned.loanInstallment && setLoans) {
-      setLoans((loans || []).map((loan) => {
+      setLoans((prev) => (prev || []).map((loan) => {
         if (loan.id !== cleaned.loanInstallment.loanId) return loan;
         const already = (loan.paidInstallments || []).some((p) => p.no === cleaned.loanInstallment.no);
         if (already) return loan;
@@ -7759,7 +7814,7 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
     setModal(null);
   };
 
-  const remove = (id) => setExpenses(expenses.filter((e) => e.id !== id));
+  const remove = (id) => setExpenses((prev) => prev.filter((e) => e.id !== id));
 
   const fromLabel = (id) => {
     if (id === "CASH") return "เงินสดหน้าร้าน";
@@ -7786,7 +7841,7 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
   const totalAll = expenses.reduce((s, e) => s + calcTotals(e).net, 0);
 
   // เดือนปัจจุบัน (ตามรูปแบบ YYYY-MM ของวันที่ตามบิล)
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentMonth = localDateStr().slice(0, 7);
   const totalThisMonth = expenses.filter((e) => ((e.billDate || e.date) || "").startsWith(currentMonth)).reduce((s, e) => s + calcTotals(e).net, 0);
 
   // สรุปตามหมวดหมู่ใหญ่ พร้อม breakdown หมวดหมู่ย่อย
@@ -7990,8 +8045,9 @@ function ExpensesTab({ expenses, setExpenses, storeBankAccounts, loans, setLoans
             <Field label="วันที่ตามบิล">
               <input type="date" style={inputStyle} value={form.billDate} onChange={(e) => {
                 const newDate = e.target.value;
-                const newRefNo = genId("EX", expenses, newDate);
-                setForm({ ...form, billDate: newDate, refNo: newRefNo });
+                // เปลี่ยนเลขที่อัตโนมัติเฉพาะตอนสร้างใหม่ — ตอนแก้ไขต้องคงเลขเดิมไว้
+                if (modal.mode === "add") setForm({ ...form, billDate: newDate, refNo: genId("EX", expenses, newDate) });
+                else setForm({ ...form, billDate: newDate });
               }} />
             </Field>
             <Field label="ผู้รับเงิน / ร้านค้า">
@@ -8408,7 +8464,7 @@ function ExpenseCategoriesTab({ expenseCategories, setExpenseCategories, expense
       updated[trimmed] = subs;
       setExpenseCategories(updated);
       if (trimmed !== mainModal.oldName) {
-        setExpenses(expenses.map((e) => {
+        setExpenses((prev) => prev.map((e) => {
           if (!(e.items && e.items.length > 0)) {
             return (e.mainCategory === mainModal.oldName) ? { ...e, mainCategory: trimmed } : e;
           }
@@ -8428,7 +8484,6 @@ function ExpenseCategoriesTab({ expenseCategories, setExpenseCategories, expense
     const updated = { ...expenseCategories };
     delete updated[main];
     setExpenseCategories(updated);
-    saveToSupabase('expenseCategories', updated);
   };
 
   // ---------- หมวดหมู่ย่อย ----------
@@ -8448,7 +8503,7 @@ function ExpenseCategoriesTab({ expenseCategories, setExpenseCategories, expense
       if (trimmed !== subModal.oldName && subs.some((s) => s.name === trimmed)) { alert("มีหมวดหมู่ย่อยนี้อยู่แล้ว"); return; }
       setExpenseCategories({ ...expenseCategories, [main]: subs.map((s) => (s.name === subModal.oldName ? cleaned : s)) });
       if (trimmed !== subModal.oldName) {
-        setExpenses(expenses.map((e) => {
+        setExpenses((prev) => prev.map((e) => {
           if (!(e.items && e.items.length > 0)) {
             return (e.mainCategory === main && e.subCategory === subModal.oldName) ? { ...e, subCategory: trimmed } : e;
           }
@@ -8467,7 +8522,6 @@ function ExpenseCategoriesTab({ expenseCategories, setExpenseCategories, expense
     }
     const updated = { ...expenseCategories, [main]: subsOf(main).filter((s) => s.name !== subName) };
     setExpenseCategories(updated);
-    saveToSupabase('expenseCategories', updated);
   };
 
   return (
@@ -8584,8 +8638,8 @@ function StoreBankAccountsTab({ accounts, setAccounts, purchases, sales, expense
   const [stmtYear, setStmtYear] = useState(new Date().getFullYear());
   const [stmtMonth, setStmtMonth] = useState(new Date().getMonth() + 1);
   const [stmtMode, setStmtMode] = useState("month"); // "month" | "range"
-  const [stmtDateFrom, setStmtDateFrom] = useState(new Date().toISOString().slice(0, 10));
-  const [stmtDateTo, setStmtDateTo] = useState(new Date().toISOString().slice(0, 10));
+  const [stmtDateFrom, setStmtDateFrom] = useState(localDateStr());
+  const [stmtDateTo, setStmtDateTo] = useState(localDateStr());
   const blank = { id: "", bankName: BANK_NAMES[0], accountNo: "", accountName: "", branch: "", openingBalance: 0, accountType: "" };
   const [form, setForm] = useState(blank);
 
@@ -8594,12 +8648,12 @@ function StoreBankAccountsTab({ accounts, setAccounts, purchases, sales, expense
   const save = () => {
     if (!form.bankName || !form.accountNo.trim()) return;
     const cleaned = { ...form, openingBalance: Number(form.openingBalance) || 0 };
-    if (modal.mode === "add") setAccounts([...accounts, cleaned]);
-    else setAccounts(accounts.map((a) => (a.id === modal.item.id ? cleaned : a)));
+    if (modal.mode === "add") setAccounts((prev) => [...prev, cleaned]);
+    else setAccounts((prev) => prev.map((a) => (a.id === modal.item.id ? cleaned : a)));
     setModal(null);
   };
 
-  const remove = (id) => setAccounts(accounts.filter((a) => a.id !== id));
+  const remove = (id) => setAccounts((prev) => prev.filter((a) => a.id !== id));
 
   // สร้าง Statement รายการเดินบัญชี
   const buildStatement = (acc) => {
@@ -8947,7 +9001,7 @@ function BankTransferTab({ storeBankAccounts, bankTransfers, setBankTransfers })
   const [modal, setModal] = useState(null);
   const blankForm = () => ({
     id: "TF" + Date.now().toString().slice(-6),
-    date: new Date().toISOString().slice(0, 10),
+    date: localDateStr(),
     fromBankId: storeBankAccounts[0]?.id || "",
     toBankId: storeBankAccounts[1]?.id || storeBankAccounts[0]?.id || "",
     amount: 0,
@@ -8971,8 +9025,8 @@ function BankTransferTab({ storeBankAccounts, bankTransfers, setBankTransfers })
     if (!form.fromBankId || !form.toBankId || !(Number(form.amount) > 0)) return;
     if (form.fromBankId === form.toBankId) { alert("บัญชีต้นทางและปลายทางต้องต่างกัน"); return; }
     const t = { ...form, amount: Number(form.amount) };
-    if (modal.mode === "add") setBankTransfers([t, ...transfers]);
-    else setBankTransfers(transfers.map((x) => x.id === modal.item.id ? t : x));
+    if (modal.mode === "add") setBankTransfers((prev) => [t, ...prev]);
+    else setBankTransfers((prev) => prev.map((x) => x.id === modal.item.id ? t : x));
     setModal(null);
   };
 
@@ -9026,7 +9080,7 @@ function BankTransferTab({ storeBankAccounts, bankTransfers, setBankTransfers })
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               <button style={iconBtn} onClick={() => { setForm({ ...t }); setModal({ mode: "edit", item: t }); }}><Edit2 size={14} /></button>
-              <button style={btnDanger} onClick={() => confirmAction(`ต้องการลบรายการโยกเงิน "${t.id}" จำนวน ฿${fmt(t.amount)} ใช่หรือไม่?`, () => setBankTransfers(transfers.filter((x) => x.id !== t.id)))}><Trash2 size={14} /></button>
+              <button style={btnDanger} onClick={() => confirmAction(`ต้องการลบรายการโยกเงิน "${t.id}" จำนวน ฿${fmt(t.amount)} ใช่หรือไม่?`, () => setBankTransfers((prev) => prev.filter((x) => x.id !== t.id)))}><Trash2 size={14} /></button>
             </div>
           </div>
         ))}
@@ -9073,7 +9127,7 @@ function AssetsTab({ assets, setAssets }) {
 
   const blankForm = () => ({
     id: genId("AS", assets),
-    name: "", category: ASSET_CATEGORIES[0], purchaseDate: new Date().toISOString().slice(0, 10),
+    name: "", category: ASSET_CATEGORIES[0], purchaseDate: localDateStr(),
     cost: 0, lifeYears: 5, depreciationMethod: "เส้นตรง", note: "",
   });
   const [form, setForm] = useState(blankForm());
@@ -9092,9 +9146,10 @@ function AssetsTab({ assets, setAssets }) {
 
   const save = () => {
     if (!form.name.trim()) return;
+    if (isDuplicateId(assets, form.id, modal)) { alertDuplicateId(form.id); return; }
     const cleaned = { ...form, cost: Number(form.cost) || 0, lifeYears: Number(form.lifeYears) || 1 };
-    if (modal.mode === "add") setAssets([...assets, cleaned]);
-    else setAssets(assets.map((a) => a.id === modal.item.id ? cleaned : a));
+    if (modal.mode === "add") setAssets((prev) => [...prev, cleaned]);
+    else setAssets((prev) => prev.map((a) => a.id === modal.item.id ? cleaned : a));
     setModal(null);
   };
 
@@ -9154,7 +9209,7 @@ function AssetsTab({ assets, setAssets }) {
                 <td style={{ ...tdStyle, textAlign: "right" }}>
                   <div style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
                     <button style={iconBtn} onClick={() => { setForm({ ...a }); setModal({ mode: "edit", item: a }); }}><Edit2 size={14} /></button>
-                    <button style={btnDanger} onClick={() => confirmAction(`ต้องการลบทรัพย์สิน "${a.name}" ใช่หรือไม่?`, () => setAssets(assets.filter((x) => x.id !== a.id)))}><Trash2 size={14} /></button>
+                    <button style={btnDanger} onClick={() => confirmAction(`ต้องการลบทรัพย์สิน "${a.name}" ใช่หรือไม่?`, () => setAssets((prev) => prev.filter((x) => x.id !== a.id)))}><Trash2 size={14} /></button>
                   </div>
                 </td>
               </tr>
@@ -9444,8 +9499,8 @@ function TaxSummaryTab({ purchases, sales, expenses }) {
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1);
   const [mode, setMode] = useState("month"); // "month" | "range"
-  const [rangeStart, setRangeStart] = useState(now.toISOString().slice(0, 8) + "01");
-  const [rangeEnd, setRangeEnd] = useState(now.toISOString().slice(0, 10));
+  const [rangeStart, setRangeStart] = useState(localDateStr(now).slice(0, 8) + "01");
+  const [rangeEnd, setRangeEnd] = useState(localDateStr(now));
 
   const MONTH_NAMES = ["","มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
   const yearOptions = [];
@@ -9725,8 +9780,8 @@ function DeliveryTab({ deliveries, setDeliveries, customers, sales, products, co
 
   const blankItem = () => ({ id: "DI" + Date.now().toString().slice(-6) + Math.floor(Math.random() * 1000), productId: "", qty: 0, containerWeight: 0, containerType: "" });
   const blankForm = () => ({
-    id: genId("DV", deliveries, new Date().toISOString().slice(0, 10)),
-    date: new Date().toISOString().slice(0, 10),
+    id: genId("DV", deliveries, localDateStr()),
+    date: localDateStr(),
     customerId: "",
     relatedSaleId: "",
     items: [blankItem()],
@@ -9751,13 +9806,14 @@ function DeliveryTab({ deliveries, setDeliveries, customers, sales, products, co
 
   const save = () => {
     if (!form.customerId || form.items.length === 0) return;
+    if (isDuplicateId(deliveries, form.id, modal)) { alertDuplicateId(form.id); return; }
     const cleaned = { ...form, items: form.items.map((it) => ({ ...it, qty: Number(it.qty) || 0, containerWeight: Number(it.containerWeight) || 0 })) };
-    if (modal.mode === "add") setDeliveries([...deliveries, cleaned]);
-    else setDeliveries(deliveries.map((d) => (d.id === modal.item.id ? cleaned : d)));
+    if (modal.mode === "add") setDeliveries((prev) => [...prev, cleaned]);
+    else setDeliveries((prev) => prev.map((d) => (d.id === modal.item.id ? cleaned : d)));
     setModal(null);
   };
 
-  const remove = (id) => setDeliveries(deliveries.filter((d) => d.id !== id));
+  const remove = (id) => setDeliveries((prev) => prev.filter((d) => d.id !== id));
 
   const filtered = deliveries
     .filter((d) => d.id.includes(search) || custName(d.customerId).includes(search) || (d.vehicleNo || "").includes(search))
@@ -9833,7 +9889,7 @@ function DeliveryTab({ deliveries, setDeliveries, customers, sales, products, co
         <Modal title={modal.mode === "add" ? "สร้างใบส่งสินค้า" : "แก้ไขใบส่งสินค้า"} onClose={() => setModal(null)} wide>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0 16px" }}>
             <Field label="เลขที่ใบส่ง"><input style={inputStyle} value={form.id} onChange={(e) => setForm({ ...form, id: e.target.value })} placeholder="เช่น DV260622001" /></Field>
-            <Field label="วันที่"><input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, id: genId("DV", deliveries, e.target.value) })} /></Field>
+            <Field label="วันที่"><input type="date" style={inputStyle} value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value, ...(modal.mode === "add" ? { id: genId("DV", deliveries, e.target.value) } : {}) })} /></Field>
             <Field label="ลูกค้า">
               <CustomerSelect customers={customers} value={form.customerId} onChange={(cid) => setForm({ ...form, customerId: cid, relatedSaleId: "" })} labelWithId={false} />
             </Field>
@@ -10259,25 +10315,32 @@ function MonthlyReportTab({ purchases, sales, expenses, deposits, inventory, exp
   const dividendPaymentsThisYear = (dividendPayments || []).filter((d) => (d.date || "").startsWith(String(year)));
   const totalDividendPaidThisYear = dividendPaymentsThisYear.reduce((s, d) => s + (Number(d.amount) || 0), 0);
   const [divPayForm, setDivPayForm] = useState(null); // {date, amount}
-  const openDivPayForm = () => setDivPayForm({ id: "DIV" + Date.now().toString().slice(-6), date: new Date().toISOString().slice(0, 10), amount: "" });
+  const openDivPayForm = () => setDivPayForm({ id: "DIV" + Date.now().toString().slice(-6), date: localDateStr(), amount: "" });
   const saveDivPayment = () => {
     if (!divPayForm || !(Number(divPayForm.amount) > 0)) return;
-    setDividendPayments([...(dividendPayments || []), { ...divPayForm, amount: Number(divPayForm.amount) }]);
+    setDividendPayments((prev) => [...(prev || []), { ...divPayForm, amount: Number(divPayForm.amount) }]);
     setDivPayForm(null);
   };
-  const removeDivPayment = (id) => setDividendPayments((dividendPayments || []).filter((d) => d.id !== id));
+  const removeDivPayment = (id) => setDividendPayments((prev) => (prev || []).filter((d) => d.id !== id));
 
 
   const totalSharePercent = shareholders.reduce((s, sh) => s + (Number(sh.percent) || 0), 0);
   const dividendPool = Math.max(0, netProfit);
 
+  // อ้างอิงด้วย id แทนลำดับ (ลำดับอาจเลื่อนถ้ามีข้อมูลจากเครื่องอื่นเข้ามา)
   const updateShareholder = (idx, field, value) => {
-    const updated = [...shareholders];
-    updated[idx] = { ...updated[idx], [field]: value };
-    setShareholders(updated);
+    const id = shareholders[idx]?.id;
+    setShareholders((prev) => prev.map((sh, i) => ((id != null ? sh.id === id : i === idx) ? { ...sh, [field]: value } : sh)));
   };
-  const addShareholder = () => setShareholders([...shareholders, { id: "SH" + (shareholders.length + 1), name: `หุ้นส่วน ${shareholders.length + 1}`, percent: 0 }]);
-  const removeShareholder = (idx) => setShareholders(shareholders.filter((_, i) => i !== idx));
+  // รหัสใหม่ = เลขมากสุด + 1 (เดิมใช้จำนวนคน+1 ลบคนแล้วเพิ่มใหม่จะได้รหัสซ้ำ)
+  const addShareholder = () => setShareholders((prev) => {
+    const maxNo = prev.reduce((m, sh) => Math.max(m, parseInt(String(sh.id || "").replace(/^SH/, ""), 10) || 0), 0);
+    return [...prev, { id: "SH" + (maxNo + 1), name: `หุ้นส่วน ${prev.length + 1}`, percent: 0 }];
+  });
+  const removeShareholder = (idx) => {
+    const id = shareholders[idx]?.id;
+    setShareholders((prev) => prev.filter((sh, i) => (id != null ? sh.id !== id : i !== idx)));
+  };
 
   const periodLabel = `${MONTH_NAMES[month]} ${year}`;
 
