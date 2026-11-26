@@ -35,8 +35,17 @@ function toRow(product) {
 // โหลดสินค้าทั้งหมดจากตาราง products (เรียกครั้งเดียวตอนเปิดแอป)
 export async function loadProducts() {
   if (!isSupabaseReady) return []
-  const { data, error } = await supabase.from('products').select('*').order('id')
-  if (error || !data) return []
+  // คืน null เมื่อโหลดไม่สำเร็จ ([] แปลว่าโหลดสำเร็จแต่ยังไม่มีสินค้า)
+  try {
+    var { data, error } = await supabase.from('products').select('*').order('id')
+  } catch (e) {
+    console.error('loadProducts error:', e)
+    return null
+  }
+  if (error || !data) {
+    console.error('loadProducts error:', error)
+    return null
+  }
   return data.map(fromRow)
 }
 
